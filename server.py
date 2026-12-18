@@ -576,10 +576,10 @@ batches: list[Batch] = []  # sealed batches whose on_done hasn't run
 def submit_once(work, arg, *args, unless=None, site: str | None = None, batch: Batch | None = None) -> bool:
     """Queue a job unless it's already pending or unless() (called with lock held) is true. With a
     site, the job waits in that site's queue (see site_queues) instead of the shared executor. With a
-    batch, the batch waits for it, even if it was already pending."""
+    batch, the batch waits for it, even if it was already pending; a cancelled batch takes no more jobs."""
     key = work.key(arg)
     with lock:
-        if unless is not None and unless():
+        if (unless is not None and unless()) or (batch is not None and batch.cancelled):
             return False
         if batch is not None:
             batch.keys.add(key)
@@ -1398,16 +1398,22 @@ def full_refresh_subscription(url: str):
     3. A post whose page answers that it's gone (404 or 410) is dropped (see finish_full_refresh).
     Its progress and, once done, what changed are in full_refreshes; its fetches are a Batch."""
     with lock:
-        s = subscriptions.get(url, {})
-        before = {p["url"]: shown_details(s, p) for p in s.get("items", [])}
-        run = full_refreshes[url] = {"started": time.time(), "phase": "feed", "before": before,
-                                     "batch": Batch(on_done=lambda batch: finish_full_refresh(url, run))}
+        run = full_refreshes.get(url)
+        if run is None or run["phase"] != "queued":  # not started by start_full_refresh
+            run = new_full_refresh(url)
+        run["phase"] = "feed"
     try:
+        if run["batch"].cancelled:  # before it started
+            run["batch"].seal()
+            return
         with lock:
             if daily_limit.get("paused"):
                 raise feeds.FeedError("subscriptions wait until you allow the change past the daily limit")
         source, fresh = read_source(url, None, True)
         now = time.time()
+        if run["batch"].cancelled:  # while it read the source: nothing has changed yet, so nothing does
+            run["batch"].seal()
+            return
         if not apply_change(url, lambda old: rebuilt(source, fresh, old, now)):
             raise feeds.FeedError("it would go past the daily limit on posts added or removed")
         listed = {post_key(p) for p in fresh["items"]}
@@ -1418,7 +1424,7 @@ def full_refresh_subscription(url: str):
                 # A post known only by its address needs its page, a video's too, for its title.
                 if (k := details_key({**p, "kind": "subscription"}) if post_key(p) in listed else p["url"]) is not None))
             run["phase"] = "details"
-        for key in keys:
+        for key in keys:  # a cancelled batch takes no more (see cancel_full_refresh)
             schedule_details(key, force=True, batch=run["batch"])
         schedule_older(url, batch=run["batch"])
         run["batch"].seal()
@@ -1440,6 +1446,18 @@ def finish_full_refresh(url: str, run: dict):
         run.update(phase="done", finished=time.time(), summary=summary)
 
 
+def cancel_full_refresh(url: str) -> bool:
+    """Stop a subscription's full refresh: it queues no more fetches and drops those still waiting in
+    the site queues. Fetches already done stay done, and its summary says what changed until then.
+    False if none is under way."""
+    with lock:
+        run = full_refreshes.get(url)
+        if run is None or run["phase"] == "done":
+            return False
+    run["batch"].cancel()
+    return True
+
+
 def full_refresh_status(url: str) -> dict | None:
     """A subscription's full refresh as the page shows it: its phase, how many of its posts' fetches are
     done, and once all are, what changed (see refresh_summary). None if there hasn't been one. Call with
@@ -1449,7 +1467,8 @@ def full_refresh_status(url: str) -> dict | None:
         return None
     done, total = run["batch"].progress()
     return {"phase": run["phase"], "started": run["started"], "finished": run.get("finished"),
-            "done": done, "total": total, "summary": run.get("summary"), "error": run.get("error")}
+            "done": done, "total": total, "summary": run.get("summary"), "error": run.get("error"),
+            "cancelled": run["batch"].cancelled}
 
 
 def refresh_summary(s: dict, before: dict) -> dict:
@@ -1470,13 +1489,25 @@ def refresh_summary(s: dict, before: dict) -> dict:
             "missing": sum(shown_details(s, p)["missing"] for p in s.get("items", []))}
 
 
+def new_full_refresh(url: str) -> dict:
+    """A full refresh of the subscription, queued: what its posts show now, to compare once it's done,
+    and the Batch of its fetches. Call with lock held."""
+    s = subscriptions.get(url, {})
+    run = full_refreshes[url] = {"started": time.time(), "phase": "queued",
+                                 "before": {p["url"]: shown_details(s, p) for p in s.get("items", [])},
+                                 "batch": Batch(on_done=lambda batch: finish_full_refresh(url, run))}
+    return run
+
+
 def start_full_refresh(url: str) -> bool:
-    """Start a subscription's full refresh (see full_refresh_subscription) unless one is under way."""
+    """Start a subscription's full refresh (see full_refresh_subscription) unless one is under way. It's
+    recorded before this returns, so the page that asked shows it under way at once."""
     if url not in read_entries(FEEDS_FILE):
         return False
     with lock:
-        if url in full_refreshes and full_refresh_status(url)["phase"] != "done":
+        if url in full_refreshes and full_refreshes[url]["phase"] != "done":
             return True
+        new_full_refresh(url)
     submit_once(full_refresh_subscription, url)
     return True
 
@@ -3097,6 +3128,7 @@ POST_APIS = {
     "/api/subscriptions/remove": lambda body: with_status(unsubscribe(str(body.get("url", "")))),
     "/api/subscriptions/check": lambda body: with_status(check_subscription(str(body.get("url", "")))),
     "/api/subscriptions/full-refresh": lambda body: with_status(start_full_refresh(str(body.get("url", "")))),
+    "/api/subscriptions/full-refresh/cancel": lambda body: with_status(cancel_full_refresh(str(body.get("url", "")))),
     "/api/subscriptions/tag": tag_posts_api,
     "/api/subscriptions/untag": untag_posts_api,
     "/api/viewed": lambda body: ok(set_viewed(str(body.get("url", "")))),

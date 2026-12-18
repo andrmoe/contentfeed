@@ -162,7 +162,7 @@ const refreshing = (s) => !!s.full_refresh && s.full_refresh.phase !== "done";
 function fullRefreshStatus(s) {
   const run = s.full_refresh;
   if (!run) return null;
-  if (run.phase === "feed") return el("div", { class: "full-refresh", role: "status" }, "Refreshing everything: reading the source again…");
+  if (run.phase === "queued" || run.phase === "feed") return el("div", { class: "full-refresh", role: "status" }, "Refreshing everything: reading the source again…");
   if (run.phase === "details") {
     return el("div", { class: "full-refresh", role: "status" },
       `Refreshing everything: fetched the details of ${run.done} of ${postCount(run.total)} `,
@@ -178,7 +178,9 @@ function fullRefreshStatus(s) {
     sum.missing ? `${sum.missing} still missing details` : "",
     sum.failed ? `${sum.failed} couldn't be fetched` : "",
   ].filter(Boolean);
-  const text = `Refreshed everything ${when(run.finished)}: ${parts.join(", ")}.`;
+  const text = run.cancelled
+    ? `Refresh cancelled ${when(run.finished)}, after ${run.done} of ${postCount(run.total)}: ${parts.join(", ")}.`
+    : `Refreshed everything ${when(run.finished)}: ${parts.join(", ")}.`;
   if (!sum.changed.length) return el("div", { class: "full-refresh", role: "status" }, text);
   return el("details", { class: "full-refresh", role: "status" }, el("summary", {}, text),
     el("ul", {}, ...sum.changed.map((c) => el("li", {},
@@ -228,16 +230,18 @@ function subscriptionControls(s, onUpdate, onRemoved, folders = []) {
     if (data.subscriptions) onUpdate(data.subscriptions, data.folders, data.paused);
   });
 
-  // Rebuild the subscription from scratch (see server.full_refresh_subscription). Its progress and
-  // result show in fullRefreshStatus.
-  const fullBtn = el("button", { type: "button", title: "Read everything again from scratch: the source, then every post's own page. Only each post's address and what you did with it are kept. Posts whose page is gone are removed; posts whose details can't be fetched wait outside the main feed." },
-    refreshing(s) ? "Refreshing…" : "Refresh everything");
-  if (refreshing(s)) fullBtn.disabled = true;
+  // Rebuild the subscription from scratch (see server.full_refresh_subscription), or, while it runs,
+  // cancel it: fetches already done stay done. Its progress and result show in fullRefreshStatus.
+  const fullBtn = refreshing(s)
+    ? el("button", { type: "button", title: "Stop refreshing: no more fetches are queued and those still waiting are dropped. What's been fetched so far stays." }, "Cancel refresh")
+    : el("button", { type: "button", title: "Read everything again from scratch: the source, then every post's own page. Only each post's address and what you did with it are kept. Posts whose page is gone are removed; posts whose details can't be fetched wait outside the main feed." },
+      "Refresh everything");
   fullBtn.addEventListener("click", async () => {
+    const cancelling = refreshing(s);
     fullBtn.disabled = true;
-    fullBtn.textContent = "Refreshing…";
-    const { ok, data } = await api("/api/subscriptions/full-refresh", { url: s.url });
-    if (!ok) say("That subscription is no longer in feeds.txt.", true);
+    fullBtn.textContent = cancelling ? "Cancelling…" : "Refreshing…";
+    const { ok, data } = await api(cancelling ? "/api/subscriptions/full-refresh/cancel" : "/api/subscriptions/full-refresh", { url: s.url });
+    if (!ok) say(cancelling ? "That refresh had already finished." : "That subscription is no longer in feeds.txt.", true);
     if (data.subscriptions) onUpdate(data.subscriptions, data.folders, data.paused);
   });
 
