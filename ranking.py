@@ -558,7 +558,7 @@ def follows(before: tuple[int, ...], after: tuple[int, ...]) -> bool:
 
 def title_series(posts: list[dict]) -> dict[str, dict]:
     """For a subscription's posts, in feed order: {a post's url: the post it follows}, the nearest one if several."""
-    numbers = [title_numbers(p["title"] or "") for p in posts]
+    numbers = [title_numbers(p.get("title") or "") for p in posts]
     out = {}
     for i, p in enumerate(posts):
         if not numbers[i]:

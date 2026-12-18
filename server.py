@@ -375,15 +375,21 @@ def fetch_metadata(url: str) -> dict:
 state_version = 0
 
 
+# Held while a file is written, so two threads saving the same file, such as two sites' fetches saving
+# the cache, don't share its temporary file, and the later save is written last.
+save_lock = threading.Lock()
+
+
 def save_json(path: Path, obj: dict, *, affects_feed: bool = True):
     global state_version
-    with lock:
-        data = json.dumps(obj, indent=1)
-        if affects_feed:
-            state_version += 1
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(data, encoding="utf-8")
-    tmp.replace(path)
+    with save_lock:
+        with lock:
+            data = json.dumps(obj, indent=1)
+            if affects_feed:
+                state_version += 1
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(data, encoding="utf-8")
+        tmp.replace(path)
 
 
 def load_json(path: Path) -> dict:
@@ -814,11 +820,14 @@ class Source:
     takes, such as not reading again the posts it has, is driven by prior. force reads it even if it
     was read lately.
     claims(url): whether a new subscription is this kind by its address, or a login for its server.
-    saved_as(old): whether a subscription saved before sources were recorded is this kind."""
+    saved_as(old): whether a subscription saved before sources were recorded is this kind.
+    pages: whether its posts have pages of their own to read their details from (see fetch_metadata);
+    if not, the source is the only place they come from (see missing_details)."""
     name: str
     read: Callable[[str, dict | None, bool], dict | None]
     claims: Callable[[str], bool] = lambda url: False
     saved_as: Callable[[dict], bool] = lambda old: False
+    pages: bool = True
 
 
 # The kinds of subscription, in the order a new one's address is tried (see detect_source). A
@@ -827,17 +836,18 @@ SOURCE_TABLE = (
     Source("list", lambda url, prior, force: linklists.fetch(list_file(url)), claims=lambda url: bool(linklists.name_of(url))),
     Source("nrk", lambda url, prior, force: nrk.fetch(url, saved_urls(prior)), claims=lambda url: bool(nrk.series_id(url))),
     Source("citations", read_citations, claims=citations.is_paper),
-    Source("scholar", read_scholar, claims=lambda url: bool(scholar.user_id(url))),
+    Source("scholar", read_scholar, claims=lambda url: bool(scholar.user_id(url)), pages=False),
     Source("jellyfin", lambda url, prior, force: jellyfin.fetch(url, jellyfin_login(url)),
            claims=lambda url: has_login(jellyfin.read_logins, jellyfin.login_for, JELLYFIN_FILE)(url),
-           saved_as=lambda old: any(p.get("jellyfin") for p in old.get("items", []))),
+           saved_as=lambda old: any(p.get("jellyfin") for p in old.get("items", [])), pages=False),
     Source("audiobookshelf", lambda url, prior, force: audiobookshelf.fetch(url, audiobookshelf_login(url)),
            claims=lambda url: has_login(audiobookshelf.read_logins, audiobookshelf.login_for, AUDIOBOOKSHELF_FILE)(url),
-           saved_as=lambda old: any(p.get("audiobookshelf") for p in old.get("items", []))),
+           saved_as=lambda old: any(p.get("audiobookshelf") for p in old.get("items", [])), pages=False),
     Source("page", lambda url, prior, force: pages.fetch(url, saved_urls(prior)), saved_as=lambda old: bool(old.get("page"))),
     Source("feed", read_feed, saved_as=lambda old: bool(old.get("feed_url"))),
     Source("caldav", lambda url, prior, force: fetch_calendar(url),
-           saved_as=lambda old: bool(old.get("events")) or any(p.get("calendar_kind") for p in old.get("items", []))),
+           saved_as=lambda old: bool(old.get("events")) or any(p.get("calendar_kind") for p in old.get("items", [])),
+           pages=False),
 )
 SOURCE_BY_NAME = {source.name: source for source in SOURCE_TABLE}
 SOURCES = tuple(SOURCE_BY_NAME)
@@ -1002,13 +1012,14 @@ def load_older(url: str):
             return
 
 
-def schedule_older(url: str):
-    """Load a YouTube subscription's older videos once, after its feed has been read."""
+def schedule_older(url: str, batch: Batch | None = None):
+    """Load a YouTube subscription's older videos once, after its feed has been read. With a batch, as
+    one of its jobs (see Batch)."""
     def done_or_failed_lately():
         s = subscriptions.get(url, {})
         return ((s.get("older_loaded") and s.get("playlists_loaded")) or not feeds.youtube_playlist_id(s.get("feed_url") or "")
                 or time.time() - s.get("older_error", {}).get("time", 0) < OLDER_RETRY or bool(daily_limit.get("paused")))
-    submit_once(load_older, url, unless=done_or_failed_lately)
+    submit_once(load_older, url, unless=done_or_failed_lately, batch=batch)
 
 
 def subscribe(line: str) -> str | None:
@@ -1358,26 +1369,58 @@ def shown_details(s: dict, post: dict) -> dict:
             "missing": missing_details(item)}
 
 
+def address_only(post: dict) -> dict:
+    """What a full refresh keeps of a post its source no longer lists: its identity alone, the rest to
+    come from its own page (see resolve)."""
+    return {"url": post["url"], "title": None, "published": None,
+            **({"youtube": post["youtube"]} if post.get("youtube") else {})}
+
+
+def rebuilt(source: str, fresh: dict, old: dict, now: float) -> dict:
+    """A subscription's entry rebuilt from scratch: what its source says now, and nothing else saved
+    about it but the addresses of posts the source no longer lists, where they can be rebuilt from their
+    own pages (see Source.pages). A source that lists all it has (complete) keeps none."""
+    listed = {post_key(p) for p in fresh["items"]}
+    unlisted = [] if fresh.get("complete") or not SOURCE_BY_NAME[source].pages else [
+        address_only(p) for p in old.get("items", []) if post_key(p) not in listed]
+    return {**fresh, "items": newest_first([*fresh["items"], *unlisted]), "fetched": now, "source": source}
+
+
 @job("full:")
 def full_refresh_subscription(url: str):
-    """Check a subscription for new posts, then fetch every post's details again (see details_key), even
-    those it has, so details saved by older versions or from a page that has changed are replaced. Its
-    progress and, once done, what changed are in full_refreshes; its fetches are a Batch, which says
-    when they're done (see finish_full_refresh)."""
+    """Rebuild a subscription from scratch. Kept: each post's address and what you did with it (opened,
+    tagged, not next up, saved apart from it), and the subscription's address, folder and logins. All
+    else is read again:
+    1. From the source, found again and read whole (see read_source), including a YouTube channel's
+       older videos and playlists.
+    2. From each post's own page (or video), always; a post the source no longer lists comes from its
+       page alone (see rebuilt).
+    3. A post whose page answers that it's gone (404 or 410) is dropped (see finish_full_refresh).
+    Its progress and, once done, what changed are in full_refreshes; its fetches are a Batch."""
     with lock:
         s = subscriptions.get(url, {})
         before = {p["url"]: shown_details(s, p) for p in s.get("items", [])}
         run = full_refreshes[url] = {"started": time.time(), "phase": "feed", "before": before,
                                      "batch": Batch(on_done=lambda batch: finish_full_refresh(url, run))}
     try:
-        run_now(refresh_subscription, url, True)
+        with lock:
+            if daily_limit.get("paused"):
+                raise feeds.FeedError("subscriptions wait until you allow the change past the daily limit")
+        source, fresh = read_source(url, None, True)
+        now = time.time()
+        if not apply_change(url, lambda old: rebuilt(source, fresh, old, now)):
+            raise feeds.FeedError("it would go past the daily limit on posts added or removed")
+        listed = {post_key(p) for p in fresh["items"]}
         with lock:
             s = subscriptions.get(url, {})
-            keys = list(dict.fromkeys(k for p in s.get("items", [])
-                                      if (k := details_key({**p, "kind": "subscription"})) is not None))
+            keys = list(dict.fromkeys(
+                k for p in s.get("items", [])
+                # A post known only by its address needs its page, a video's too, for its title.
+                if (k := details_key({**p, "kind": "subscription"}) if post_key(p) in listed else p["url"]) is not None))
             run["phase"] = "details"
         for key in keys:
             schedule_details(key, force=True, batch=run["batch"])
+        schedule_older(url, batch=run["batch"])
         run["batch"].seal()
     except Exception as e:  # say it stopped, rather than seem under way forever
         with lock:
@@ -1385,9 +1428,16 @@ def full_refresh_subscription(url: str):
 
 
 def finish_full_refresh(url: str, run: dict):
-    """Once a full refresh's fetches are done: say what changed (see refresh_summary)."""
+    """Once a full refresh's fetches are done: drop the posts whose page said it's gone (see
+    fetch_metadata) when this refresh fetched it, and say what changed (see refresh_summary)."""
     with lock:
-        run.update(phase="done", finished=time.time(), summary=refresh_summary(subscriptions.get(url, {}), run["before"]))
+        gone = {p["url"] for p in subscriptions.get(url, {}).get("items", [])
+                if cache.get(p["url"], {}).get("gone") and cache[p["url"]].get("fetched", 0) >= run["started"]}
+    dropped = bool(gone) and apply_change(url, lambda s: {**s, "items": [p for p in s.get("items", []) if p["url"] not in gone]})
+    with lock:
+        summary = refresh_summary(subscriptions.get(url, {}), run["before"])
+        summary["gone"] = len(gone) if dropped else 0
+        run.update(phase="done", finished=time.time(), summary=summary)
 
 
 def full_refresh_status(url: str) -> dict | None:
@@ -2120,14 +2170,14 @@ ranked_cache: dict[tuple, CachedRanking] = {}
 
 
 def missing_details(post: dict) -> bool:
-    """Whether a post lacks its length, date (none, or only an approximate one) or media type (see
+    """Whether a post lacks its title, length, date (none, or only an approximate one) or media type (see
     ranking.media_type), which keeps it out of the main feed: a date is never guessed, such as from when the
     app first saw the post. Tasks, Jellyfin, Audiobookshelf and Google Scholar posts never count as missing
     them: their details can't be fetched."""
     if post.get("calendar_kind") or post.get("jellyfin") or post.get("audiobookshelf") or post.get("scholar"):
         return False
-    return (not post.get("estimated_minutes") or not post.get("published") or bool(post.get("date_approx"))
-            or ranking.media_type(post) is None)
+    return (not post.get("title") or not post.get("estimated_minutes") or not post.get("published")
+            or bool(post.get("date_approx")) or ranking.media_type(post) is None)
 
 
 def details_key(post: dict) -> str | None:

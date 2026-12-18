@@ -92,7 +92,7 @@ class PodcastFeedTests(unittest.TestCase):
     def test_an_audio_file_is_fetched_for_its_length(self):
         post = {"url": "https://cdn.example/a.mp3", "audio": "https://cdn.example/a.mp3"}
         self.assertEqual(server.details_job(post, {}), ("https://cdn.example/a.mp3", 0))
-        self.assertIsNone(server.details_job({**post, "estimated_minutes": 4, "published": 1_000_000}, {}))
+        self.assertIsNone(server.details_job({**post, "title": "A", "estimated_minutes": 4, "published": 1_000_000}, {}))
 
 
 def mp3_head(bitrate_byte=0x90, xing_frames=None, id3=b""):

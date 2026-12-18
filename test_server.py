@@ -606,7 +606,8 @@ class FullRefreshTests(ServerCase):
         server.cache[self.post["url"]] = {"url": self.post["url"], "fetched": 1, "length_version": 1,
                                           "estimated_minutes": 1, "media": None}
         self.stack.enter_context(patch.object(server, "full_refreshes", {}))
-        self.stack.enter_context(patch.object(server, "fetch_source", return_value=("feed", None)))
+        self.read = self.stack.enter_context(patch.object(server, "read_source", side_effect=lambda *a: (
+            "feed", {"title": "Example", "feed_url": self.url, "items": [copy.deepcopy(self.post)]})))
 
     def test_fetches_details_it_has_and_says_what_changed(self):
         release = threading.Event()

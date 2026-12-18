@@ -162,7 +162,7 @@ const refreshing = (s) => !!s.full_refresh && s.full_refresh.phase !== "done";
 function fullRefreshStatus(s) {
   const run = s.full_refresh;
   if (!run) return null;
-  if (run.phase === "feed") return el("div", { class: "full-refresh", role: "status" }, "Refreshing everything: checking for new posts…");
+  if (run.phase === "feed") return el("div", { class: "full-refresh", role: "status" }, "Refreshing everything: reading the source again…");
   if (run.phase === "details") {
     return el("div", { class: "full-refresh", role: "status" },
       `Refreshing everything: fetched the details of ${run.done} of ${postCount(run.total)} `,
@@ -174,6 +174,7 @@ function fullRefreshStatus(s) {
   const parts = [
     sum.new ? `${postCount(sum.new)} new` : "",
     `${sum.changed.length ? postCount(sum.changed.length) : "no posts"} with a new length or type`,
+    sum.gone ? `${postCount(sum.gone)} gone from the web, so removed` : "",
     sum.missing ? `${sum.missing} still missing details` : "",
     sum.failed ? `${sum.failed} couldn't be fetched` : "",
   ].filter(Boolean);
@@ -227,9 +228,9 @@ function subscriptionControls(s, onUpdate, onRemoved, folders = []) {
     if (data.subscriptions) onUpdate(data.subscriptions, data.folders, data.paused);
   });
 
-  // Check for new posts, then fetch every post's details again, replacing those saved (see
-  // server.full_refresh_subscription). Its progress and result show in fullRefreshStatus.
-  const fullBtn = el("button", { type: "button", title: "Check for new posts, then fetch every post's length, date and media type again, replacing what was saved. Posts whose details can't be fetched wait outside the main feed." },
+  // Rebuild the subscription from scratch (see server.full_refresh_subscription). Its progress and
+  // result show in fullRefreshStatus.
+  const fullBtn = el("button", { type: "button", title: "Read everything again from scratch: the source, then every post's own page. Only each post's address and what you did with it are kept. Posts whose page is gone are removed; posts whose details can't be fetched wait outside the main feed." },
     refreshing(s) ? "Refreshing…" : "Refresh everything");
   if (refreshing(s)) fullBtn.disabled = true;
   fullBtn.addEventListener("click", async () => {
